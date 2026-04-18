@@ -26,7 +26,9 @@ import {
   Spade,
   DoorOpen,
   Handshake,
-  Zap
+  Zap,
+  LogOut,
+  ShieldCheck
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useDropzone } from 'react-dropzone';
@@ -36,13 +38,15 @@ import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import ThreeBackground from './components/ThreeBackground';
 import * as XLSX from 'xlsx';
-import LiveLogin from './views/LiveLogin';
+import Login from './views/Login';
 import LiveLobby from './views/LiveLobby';
 import LiveSessionAdmin from './views/LiveSessionAdmin';
 import LiveSessionPlayer from './views/LiveSessionPlayer';
 import LiveSettlement from './views/LiveSettlement';
 import type { LiveUser } from './services/liveApi';
 import { useToast } from './components/Toast';
+import { useAuth } from './auth';
+import { api } from './services/api';
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -139,16 +143,14 @@ export default function App() {
   });
 
   // --- Live Play state ---
-  const [liveUser, setLiveUser] = useState<LiveUser | null>(null);
+  // Auth (unified): one identity gates the whole app. The currently
+  // signed-in user is exposed via useAuth() and shared with Live Play.
+  const { user: authUser, isAdmin, loading: authLoading, logout } = useAuth();
+  const liveUser: LiveUser | null = authUser
+    ? { id: authUser.id, name: authUser.name, username: authUser.username, mobile: authUser.mobile }
+    : null;
   const [liveRoute, setLiveRoute] = useState('lobby');
   const [liveRouteParam, setLiveRouteParam] = useState<string | null>(null);
-
-  useEffect(() => {
-    const stored = localStorage.getItem('live_poker_user');
-    if (stored) {
-      try { setLiveUser(JSON.parse(stored)); } catch { /* ignore */ }
-    }
-  }, []);
 
   const navigateLive = (path: string) => {
     const [route, ...rest] = path.split('/');
@@ -157,18 +159,7 @@ export default function App() {
   };
 
   const renderLiveSection = () => {
-    if (!liveUser) {
-      return (
-        <LiveLogin
-          onLogin={(u) => {
-            setLiveUser(u);
-            localStorage.setItem('live_poker_user', JSON.stringify(u));
-            setLiveRoute('lobby');
-            setLiveRouteParam(null);
-          }}
-        />
-      );
-    }
+    if (!liveUser) return null; // gated by top-level auth
     switch (liveRoute) {
       case 'admin':
         return (
@@ -200,8 +191,9 @@ export default function App() {
           <LiveLobby
             user={liveUser}
             onLogout={() => {
-              localStorage.removeItem('live_poker_user');
-              setLiveUser(null);
+              // Logging out of Live Play logs you out of the whole app
+              // since identity is unified.
+              logout();
               setLiveRoute('lobby');
               setLiveRouteParam(null);
             }}
@@ -212,35 +204,31 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetchData();
-  }, []);
+    if (authUser) fetchData();
+  }, [authUser?.id]);
 
   const fetchData = async () => {
-    // Defensive parser: API may return an error object (e.g. 503 when DB
-    // isn't configured) instead of an array. Always coerce to an array so
-    // the UI keeps rendering and shows empty states instead of crashing.
-    const safeArr = async <T,>(r: Response): Promise<T[]> => {
+    // Defensive parser: the API may be unreachable (503) or return an error
+    // object instead of an array. Always coerce to an array so the UI stays
+    // alive and shows empty states instead of crashing.
+    const safe = async <T,>(p: Promise<unknown>): Promise<T[]> => {
       try {
-        const j = await r.json();
+        const j = await p;
         return Array.isArray(j) ? (j as T[]) : [];
       } catch {
         return [];
       }
     };
-    try {
-      const [pRes, sRes, stRes, aRes] = await Promise.all([
-        fetch('/api/players'),
-        fetch('/api/sessions'),
-        fetch('/api/settlements'),
-        fetch('/api/players/aliases')
-      ]);
-      setPlayers(await safeArr<Player>(pRes));
-      setSessions(await safeArr<Session>(sRes));
-      setSettlements(await safeArr<Settlement>(stRes));
-      setPlayersWithAliases(await safeArr<PlayerWithAliases>(aRes));
-    } catch (error) {
-      console.error("Failed to fetch data", error);
-    }
+    const [pl, ss, st, al] = await Promise.all([
+      safe<Player>(api('/api/players')),
+      safe<Session>(api('/api/sessions')),
+      safe<Settlement>(api('/api/settlements')),
+      safe<PlayerWithAliases>(api('/api/players/aliases')),
+    ]);
+    setPlayers(pl);
+    setSessions(ss);
+    setSettlements(st);
+    setPlayersWithAliases(al);
   };
 
   const onDrop = async (acceptedFiles: File[]) => {
@@ -321,26 +309,17 @@ export default function App() {
     }
     setIsSaving(true);
     try {
-      const response = await fetch('/api/sessions', {
+      await api('/api/sessions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          date: sessionDate,
-          note: sessionNote,
-          results: validResults
-        })
+        body: { date: sessionDate, note: sessionNote, results: validResults },
       });
-      if (response.ok) {
-        setShowConfirmModal(false);
-        setPendingResults([]);
-        setSessionNote('');
-        toast.success("Session saved");
-        fetchData();
-      } else {
-        toast.error("Failed to save session");
-      }
-    } catch (error) {
-      toast.error("Failed to save session");
+      setShowConfirmModal(false);
+      setPendingResults([]);
+      setSessionNote('');
+      toast.success("Session saved");
+      fetchData();
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to save session");
     } finally {
       setIsSaving(false);
     }
@@ -351,11 +330,11 @@ export default function App() {
     if (!confirm("Are you sure you want to delete this session?")) return;
     setIsSaving(true);
     try {
-      await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
+      await api(`/api/sessions/${id}`, { method: 'DELETE' });
       toast.success("Session deleted");
       fetchData();
-    } catch (error) {
-      toast.error("Failed to delete session");
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to delete session");
     } finally {
       setIsSaving(false);
     }
@@ -373,29 +352,21 @@ export default function App() {
     }
     setIsSaving(true);
     try {
-      const response = await fetch('/api/settlements', {
+      await api('/api/settlements', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...settlementData,
-          amount: parseFloat(settlementData.amount)
-        })
+        body: { ...settlementData, amount: parseFloat(settlementData.amount) },
       });
-      if (response.ok) {
-        setShowSettlementModal(false);
-        setSettlementData({
-          payer: '',
-          payee: '',
-          amount: '',
-          date: new Date().toISOString().split('T')[0]
-        });
-        toast.success("Settlement recorded");
-        fetchData();
-      } else {
-        toast.error("Failed to record settlement");
-      }
-    } catch (error) {
-      toast.error("Failed to record settlement");
+      setShowSettlementModal(false);
+      setSettlementData({
+        payer: '',
+        payee: '',
+        amount: '',
+        date: new Date().toISOString().split('T')[0]
+      });
+      toast.success("Settlement recorded");
+      fetchData();
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to record settlement");
     } finally {
       setIsSaving(false);
     }
@@ -405,11 +376,11 @@ export default function App() {
     if (isSaving) return;
     setIsSaving(true);
     try {
-      await fetch(`/api/settlements/${id}`, { method: 'DELETE' });
+      await api(`/api/settlements/${id}`, { method: 'DELETE' });
       toast.info("Settlement voided");
       fetchData();
-    } catch (error) {
-      toast.error("Failed to undo settlement");
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to undo settlement");
     } finally {
       setIsSaving(false);
     }
@@ -419,11 +390,11 @@ export default function App() {
     if (isSaving) return;
     setIsSaving(true);
     try {
-      await fetch(`/api/settlements/${id}/restore`, { method: 'PATCH' });
+      await api(`/api/settlements/${id}/restore`, { method: 'PATCH' });
       toast.success("Settlement restored");
       fetchData();
-    } catch (error) {
-      toast.error("Failed to restore settlement");
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to restore settlement");
     } finally {
       setIsSaving(false);
     }
@@ -448,24 +419,17 @@ export default function App() {
     if (!alias) return;
     setAliasError(null);
     try {
-      const res = await fetch(`/api/players/${playerId}/aliases`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ alias })
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        setAliasError(err.error);
-        return;
-      }
+      await api(`/api/players/${playerId}/aliases`, { method: 'POST', body: { alias } });
       setNewAliasInputs({ ...newAliasInputs, [playerId]: '' });
       fetchData();
-    } catch { setAliasError("Failed to add alias"); }
+    } catch (e: any) {
+      setAliasError(e?.message || "Failed to add alias");
+    }
   };
 
   const handleRemoveAlias = async (aliasId: number) => {
     try {
-      await fetch(`/api/players/aliases/${aliasId}`, { method: 'DELETE' });
+      await api(`/api/players/aliases/${aliasId}`, { method: 'DELETE' });
       fetchData();
     } catch { toast.error("Failed to remove alias"); }
   };
@@ -475,7 +439,7 @@ export default function App() {
     if (!confirm(`Delete "${playerName}" and all their session data? This cannot be undone.`)) return;
     setIsSaving(true);
     try {
-      await fetch(`/api/players/${playerId}`, { method: 'DELETE' });
+      await api(`/api/players/${playerId}`, { method: 'DELETE' });
       toast.success(`Deleted ${playerName}`);
       fetchData();
     } catch { toast.error("Failed to delete player"); }
@@ -487,20 +451,13 @@ export default function App() {
     if (!confirm("This will merge all sessions and data from the source player into the target. This cannot be undone. Continue?")) return;
     setIsSaving(true);
     try {
-      const res = await fetch('/api/players/merge', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sourceId, targetId })
-      });
-      if (res.ok) {
-        setMergeSource(null);
-        toast.success("Players merged");
-        fetchData();
-      } else {
-        toast.error("Failed to merge players");
-      }
-    } catch { toast.error("Failed to merge players"); }
-    finally { setIsSaving(false); }
+      await api('/api/players/merge', { method: 'POST', body: { sourceId, targetId } });
+      setMergeSource(null);
+      toast.success("Players merged");
+      fetchData();
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to merge players");
+    } finally { setIsSaving(false); }
   };
 
   const calculateDebts = () => {
@@ -535,6 +492,26 @@ export default function App() {
     return debts;
   };
 
+  // ─── Auth gate ──────────────────────────────────────────────────────────
+  // Block rendering of the whole app until we know the auth state. While
+  // resolving the stored token we show a thin centered spinner so the page
+  // doesn't flicker between logged-out and logged-in views.
+  if (authLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center text-zinc-100">
+        <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-emerald-500" />
+      </div>
+    );
+  }
+  if (!authUser) {
+    return (
+      <div className="min-h-screen text-zinc-100 selection:bg-indigo-500/30">
+        <ThreeBackground />
+        <Login />
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen text-zinc-100 selection:bg-indigo-500/30">
       <ThreeBackground />
@@ -552,13 +529,31 @@ export default function App() {
             </div>
           </div>
 
-          <button
-            onClick={() => exportLedgerToPdf(sessions, players)}
-            className="flex items-center gap-2 px-5 py-2.5 bg-white text-black rounded-full text-xs font-black uppercase tracking-widest hover:bg-zinc-200 transition-all shadow-[0_0_20px_rgba(255,255,255,0.1)] active:scale-95"
-          >
-            <Download size={14} />
-            Export PDF
-          </button>
+          <div className="flex items-center gap-2">
+            {isAdmin && (
+              <span className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-[10px] font-black uppercase tracking-widest">
+                <ShieldCheck size={12} /> Admin
+              </span>
+            )}
+            <span className="hidden md:inline text-[10px] font-bold text-zinc-500 uppercase tracking-widest">
+              {authUser.name}
+            </span>
+            <button
+              onClick={() => exportLedgerToPdf(sessions, players)}
+              className="flex items-center gap-2 px-5 py-2.5 bg-white text-black rounded-full text-xs font-black uppercase tracking-widest hover:bg-zinc-200 transition-all shadow-[0_0_20px_rgba(255,255,255,0.1)] active:scale-95"
+            >
+              <Download size={14} />
+              Export PDF
+            </button>
+            <button
+              onClick={logout}
+              title="Sign out"
+              className="flex items-center gap-2 px-4 py-2.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-full text-xs font-black uppercase tracking-widest text-zinc-300 transition-all active:scale-95"
+            >
+              <LogOut size={14} />
+              <span className="hidden sm:inline">Sign out</span>
+            </button>
+          </div>
         </div>
 
         <div className="max-w-full mx-auto px-2 md:px-12 flex items-center overflow-x-auto scrollbar-hide">
@@ -600,7 +595,7 @@ export default function App() {
               label="Live Play"
             />
           </div>
-          {activeTab === 'sessions' && (
+          {activeTab === 'sessions' && isAdmin && (
             <button
               onClick={openManualEntry}
               type="button"
@@ -610,7 +605,7 @@ export default function App() {
               Manual Entry
             </button>
           )}
-          {activeTab === 'debts' && (
+          {activeTab === 'debts' && isAdmin && (
             <button
               onClick={() => setShowSettlementModal(true)}
               type="button"
@@ -728,7 +723,8 @@ export default function App() {
               exit={{ opacity: 0, y: -20 }}
               className="space-y-8"
             >
-              {/* Upload Area */}
+              {/* Upload Area — admin-only */}
+              {isAdmin && (
               <div
                 {...getRootProps()}
                 className={cn(
@@ -753,6 +749,7 @@ export default function App() {
                   </div>
                 </div>
               </div>
+              )}
 
               {uploadError && (
                 <div className="flex items-center gap-3 px-6 py-4 bg-rose-500/10 border border-rose-500/20 rounded-2xl text-rose-400 text-sm font-bold">
@@ -900,7 +897,7 @@ export default function App() {
                             </div>
                           </div>
                         </div>
-                        {!mergeSource && (
+                        {!mergeSource && isAdmin && (
                           <button
                             onClick={() => setMergeSource(player.id)}
                             title="Merge this player into another"
@@ -929,12 +926,14 @@ export default function App() {
                               className="flex items-center gap-2 px-3 py-1.5 bg-indigo-500/10 text-indigo-300 rounded-lg text-xs font-bold border border-indigo-500/20"
                             >
                               {a.alias}
-                              <button
-                                onClick={(e) => { e.stopPropagation(); handleRemoveAlias(a.id); }}
-                                className="hover:text-rose-400 transition-colors"
-                              >
-                                <X size={12} />
-                              </button>
+                              {isAdmin && (
+                                <button
+                                  onClick={(e) => { e.stopPropagation(); handleRemoveAlias(a.id); }}
+                                  className="hover:text-rose-400 transition-colors"
+                                >
+                                  <X size={12} />
+                                </button>
+                              )}
                             </span>
                           ))}
                           {player.aliases.length === 0 && (
@@ -942,20 +941,24 @@ export default function App() {
                           )}
                         </div>
                         <div className="flex gap-2" onClick={(e) => e.stopPropagation()}>
-                          <input
-                            type="text"
-                            placeholder="Add alias (e.g. Thor, Odin, Rodagaleme, Deuces)"
-                            value={newAliasInputs[player.id] || ''}
-                            onChange={(e) => setNewAliasInputs({ ...newAliasInputs, [player.id]: e.target.value })}
-                            onKeyDown={(e) => e.key === 'Enter' && handleAddAlias(player.id)}
-                            className="flex-1 px-4 py-2 bg-white/5 border border-white/10 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none text-white text-sm"
-                          />
-                          <button
-                            onClick={() => handleAddAlias(player.id)}
-                            className="px-4 py-2 bg-indigo-500/20 text-indigo-300 rounded-xl text-xs font-black uppercase tracking-widest hover:bg-indigo-500/30 transition-all border border-indigo-500/20"
-                          >
-                            Add
-                          </button>
+                          {isAdmin ? (
+                            <>
+                              <input
+                                type="text"
+                                placeholder="Add alias (e.g. Thor, Odin, Rodagaleme, Deuces)"
+                                value={newAliasInputs[player.id] || ''}
+                                onChange={(e) => setNewAliasInputs({ ...newAliasInputs, [player.id]: e.target.value })}
+                                onKeyDown={(e) => e.key === 'Enter' && handleAddAlias(player.id)}
+                                className="flex-1 px-4 py-2 bg-white/5 border border-white/10 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none text-white text-sm"
+                              />
+                              <button
+                                onClick={() => handleAddAlias(player.id)}
+                                className="px-4 py-2 bg-indigo-500/20 text-indigo-300 rounded-xl text-xs font-black uppercase tracking-widest hover:bg-indigo-500/30 transition-all border border-indigo-500/20"
+                              >
+                                Add
+                              </button>
+                            </>
+                          ) : null}
                         </div>
                       </div>
                     </motion.div>
@@ -1107,7 +1110,7 @@ export default function App() {
                         </div>
                       </div>
                       <div className="hidden sm:flex flex-col gap-1 ml-4">
-                        {settlement.status !== 'voided' ? (
+                        {isAdmin && (settlement.status !== 'voided' ? (
                           <button
                             onClick={() => handleDeleteSettlement(settlement.id)}
                             title="Undo this settlement"
@@ -1123,7 +1126,7 @@ export default function App() {
                           >
                             Restore
                           </button>
-                        )}
+                        ))}
                       </div>
                     </div>
                   </motion.div>

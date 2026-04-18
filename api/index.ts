@@ -2,6 +2,7 @@ import express from "express";
 import { Pool } from "pg";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
+import crypto from "crypto";
 
 dotenv.config();
 
@@ -146,6 +147,19 @@ const initDB = async () => {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_live_session_id
         ON sessions(live_session_id) WHERE live_session_id IS NOT NULL;
     `);
+
+    // ── Unified identity (v1.1): live_users is now the canonical users
+    //    table for the whole app. Add app-admin flag, opaque auth token,
+    //    and a FK from Fishes players → users so live + historical data
+    //    share a real identity (instead of brittle name-matching).
+    await client.query(`
+      ALTER TABLE live_users ADD COLUMN IF NOT EXISTS is_app_admin BOOLEAN DEFAULT FALSE;
+      ALTER TABLE live_users ADD COLUMN IF NOT EXISTS auth_token TEXT UNIQUE;
+      ALTER TABLE players    ADD COLUMN IF NOT EXISTS user_id UUID
+        REFERENCES live_users(id) ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS idx_players_user_id ON players(user_id);
+      CREATE INDEX IF NOT EXISTS idx_live_users_token ON live_users(auth_token);
+    `);
   } catch (err) {
     console.error("Error initialising database tables:", err);
   } finally {
@@ -167,6 +181,128 @@ app.get("/api/health", async (_req, res) => {
   } catch (err: any) {
     res.status(503).json({ ok: false, db: "error", error: err?.message });
   }
+});
+
+// ===========================================================================
+// ── UNIFIED AUTH (v1.1) ─────────────────────────────────────────────────────
+// One identity for the whole app. live_users is the canonical users table.
+// Token is an opaque random string stored in live_users.auth_token and sent
+// by the client via `Authorization: Bearer <token>` on every request.
+// ===========================================================================
+
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Express {
+    interface Request {
+      user?: {
+        id: string;
+        name: string;
+        username: string;
+        mobile?: string;
+        is_app_admin: boolean;
+      };
+    }
+  }
+}
+
+function newToken(): string {
+  return crypto.randomBytes(32).toString("base64url");
+}
+
+// Resolves Authorization: Bearer <token> → req.user (if any).
+// Never blocks: protection is enforced by requireAuth / requireAdmin below.
+async function attachUser(req: any, _res: any, next: any) {
+  if (!HAS_DB) return next();
+  const auth = req.headers.authorization || "";
+  const m = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!m) return next();
+  try {
+    const r = await pool.query(
+      "SELECT id, name, username, mobile, COALESCE(is_app_admin,false) AS is_app_admin FROM live_users WHERE auth_token = $1",
+      [m[1]]
+    );
+    if (r.rows.length) req.user = r.rows[0];
+  } catch (e) {
+    console.warn("[auth] token lookup failed:", e);
+  }
+  next();
+}
+app.use(attachUser);
+
+function requireAuth(req: any, res: any, next: any) {
+  if (!req.user) return res.status(401).json({ error: "Sign in required" });
+  next();
+}
+
+function requireAdmin(req: any, res: any, next: any) {
+  if (!req.user) return res.status(401).json({ error: "Sign in required" });
+  if (!req.user.is_app_admin)
+    return res.status(403).json({ error: "Admin only" });
+  next();
+}
+
+// Public endpoints (no auth headers needed) — register / login / who-am-I.
+
+// First-ever registered user is bootstrapped as the app admin so the
+// operator who hosts the deployment can manage everything out of the box.
+app.post("/api/auth/register", async (req, res) => {
+  const { name, username, password, mobile } = req.body;
+  if (!name || !username || !password)
+    return res.status(400).json({ error: "name, username and password are required" });
+  try {
+    const dup = await pool.query(
+      "SELECT id FROM live_users WHERE LOWER(username) = LOWER($1)",
+      [username]
+    );
+    if (dup.rows.length > 0)
+      return res.status(409).json({ error: "Username already taken" });
+
+    const isFirst = (await pool.query("SELECT COUNT(*)::int AS n FROM live_users")).rows[0].n === 0;
+    const token = newToken();
+    const r = await pool.query(
+      `INSERT INTO live_users (name, username, password, mobile, is_app_admin, auth_token)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, name, username, mobile, is_app_admin`,
+      [name.trim(), username.trim(), password, mobile || null, isFirst, token]
+    );
+    res.status(201).json({ user: r.rows[0], token });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Registration failed" });
+  }
+});
+
+app.post("/api/auth/login", async (req, res) => {
+  const { username, password } = req.body;
+  if (!username || !password)
+    return res.status(400).json({ error: "username and password are required" });
+  try {
+    const r = await pool.query(
+      "SELECT id, name, username, mobile, COALESCE(is_app_admin,false) AS is_app_admin FROM live_users WHERE LOWER(username) = LOWER($1) AND password = $2",
+      [username, password]
+    );
+    if (r.rows.length === 0)
+      return res.status(401).json({ error: "Invalid username or password" });
+    const token = newToken();
+    await pool.query("UPDATE live_users SET auth_token = $1 WHERE id = $2", [token, r.rows[0].id]);
+    res.json({ user: r.rows[0], token });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Login failed" });
+  }
+});
+
+app.get("/api/auth/me", requireAuth, (req, res) => {
+  res.json({ user: req.user });
+});
+
+app.post("/api/auth/logout", requireAuth, async (req, res) => {
+  try {
+    await pool.query("UPDATE live_users SET auth_token = NULL WHERE id = $1", [req.user!.id]);
+  } catch (e) {
+    console.warn("[auth] logout token clear failed:", e);
+  }
+  res.json({ ok: true });
 });
 
 // ===========================================================================
@@ -230,7 +366,7 @@ app.get("/api/sessions", async (req, res) => {
   }
 });
 
-app.post("/api/sessions", async (req, res) => {
+app.post("/api/sessions", requireAdmin, async (req, res) => {
   const { date, note, results } = req.body;
   const client = await pool.connect();
   try {
@@ -262,7 +398,7 @@ app.post("/api/sessions", async (req, res) => {
   }
 });
 
-app.delete("/api/sessions/:id", async (req, res) => {
+app.delete("/api/sessions/:id", requireAdmin, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -296,7 +432,7 @@ app.get("/api/settlements", async (req, res) => {
   }
 });
 
-app.post("/api/settlements", async (req, res) => {
+app.post("/api/settlements", requireAdmin, async (req, res) => {
   const { payer, payee, amount, date } = req.body;
   const client = await pool.connect();
   try {
@@ -324,7 +460,7 @@ app.post("/api/settlements", async (req, res) => {
   }
 });
 
-app.delete("/api/settlements/:id", async (req, res) => {
+app.delete("/api/settlements/:id", requireAdmin, async (req, res) => {
   try {
     await pool.query("UPDATE settlements SET status = 'voided' WHERE id = $1", [req.params.id]);
     res.json({ success: true });
@@ -366,7 +502,7 @@ app.get("/api/players/aliases", async (req, res) => {
   }
 });
 
-app.post("/api/players/:id/aliases", async (req, res) => {
+app.post("/api/players/:id/aliases", requireAdmin, async (req, res) => {
   const { alias } = req.body;
   if (!alias?.trim()) return res.status(400).json({ error: "Alias cannot be empty" });
   try {
@@ -392,7 +528,7 @@ app.post("/api/players/:id/aliases", async (req, res) => {
   }
 });
 
-app.delete("/api/players/aliases/:aliasId", async (req, res) => {
+app.delete("/api/players/aliases/:aliasId", requireAdmin, async (req, res) => {
   try {
     await pool.query("DELETE FROM player_aliases WHERE id = $1", [req.params.aliasId]);
     res.json({ success: true });
@@ -402,7 +538,7 @@ app.delete("/api/players/aliases/:aliasId", async (req, res) => {
   }
 });
 
-app.post("/api/players/merge", async (req, res) => {
+app.post("/api/players/merge", requireAdmin, async (req, res) => {
   const { sourceId, targetId } = req.body;
   if (!sourceId || !targetId || sourceId === targetId)
     return res.status(400).json({ error: "Invalid merge parameters" });
@@ -432,7 +568,7 @@ app.post("/api/players/merge", async (req, res) => {
   }
 });
 
-app.delete("/api/players/:id", async (req, res) => {
+app.delete("/api/players/:id", requireAdmin, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -451,7 +587,7 @@ app.delete("/api/players/:id", async (req, res) => {
   }
 });
 
-app.post("/api/reset", async (req, res) => {
+app.post("/api/reset", requireAdmin, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -472,7 +608,7 @@ app.post("/api/reset", async (req, res) => {
 });
 
 // AI extraction (Gemini)
-app.post("/api/extract", async (req, res) => {
+app.post("/api/extract", requireAdmin, async (req, res) => {
   const { data, mimeType, isText } = req.body;
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey)
@@ -529,46 +665,15 @@ function generateCode(): string {
   return Math.random().toString(36).substring(2, 8).toUpperCase();
 }
 
-// ── Auth ────────────────────────────────────────────────────────────────────
-
-app.post("/api/live/auth/register", async (req, res) => {
-  const { name, username, password } = req.body;
-  if (!name || !username || !password)
-    return res.status(400).json({ error: "name, username and password are required" });
-  try {
-    const dup = await pool.query(
-      "SELECT id FROM live_users WHERE LOWER(username) = LOWER($1)",
-      [username]
-    );
-    if (dup.rows.length > 0)
-      return res.status(409).json({ error: "Username already taken" });
-    const result = await pool.query(
-      "INSERT INTO live_users (name, username, password) VALUES ($1, $2, $3) RETURNING id, name, username, mobile",
-      [name.trim(), username.trim(), password]
-    );
-    res.status(201).json({ user: result.rows[0] });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: "Registration failed" });
-  }
+// ── Legacy Live auth aliases — forward to unified /api/auth/* so older
+//    clients (and the existing liveApi service) keep working unchanged.
+app.post("/api/live/auth/register", (req, res, next) => {
+  req.url = "/api/auth/register";
+  (app as any).handle(req, res, next);
 });
-
-app.post("/api/live/auth/login", async (req, res) => {
-  const { username, password } = req.body;
-  if (!username || !password)
-    return res.status(400).json({ error: "username and password are required" });
-  try {
-    const result = await pool.query(
-      "SELECT id, name, username, mobile FROM live_users WHERE LOWER(username) = LOWER($1) AND password = $2",
-      [username, password]
-    );
-    if (result.rows.length === 0)
-      return res.status(401).json({ error: "Invalid username or password" });
-    res.json({ user: result.rows[0] });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: "Login failed" });
-  }
+app.post("/api/live/auth/login", (req, res, next) => {
+  req.url = "/api/auth/login";
+  (app as any).handle(req, res, next);
 });
 
 // ── Sessions ────────────────────────────────────────────────────────────────
@@ -601,7 +706,7 @@ app.get("/api/live/sessions", async (req, res) => {
   }
 });
 
-app.post("/api/live/sessions", async (req, res) => {
+app.post("/api/live/sessions", requireAuth, async (req, res) => {
   const { name, blindValue, createdBy } = req.body;
   if (!name || !createdBy)
     return res.status(400).json({ error: "name and createdBy are required" });
@@ -633,7 +738,7 @@ app.post("/api/live/sessions", async (req, res) => {
 });
 
 // Specific session sub-routes MUST come before the /:idOrCode param route
-app.post("/api/live/session/join", async (req, res) => {
+app.post("/api/live/session/join", requireAuth, async (req, res) => {
   const { code, userId, role } = req.body;
   if (!code || !userId)
     return res.status(400).json({ error: "code and userId are required" });
@@ -672,7 +777,7 @@ app.post("/api/live/session/join", async (req, res) => {
   }
 });
 
-app.post("/api/live/session/buyin", async (req, res) => {
+app.post("/api/live/session/buyin", requireAuth, async (req, res) => {
   const { sessionId, userId, amount, status } = req.body;
   if (!sessionId || !userId || !amount)
     return res.status(400).json({ error: "sessionId, userId and amount are required" });
@@ -707,7 +812,7 @@ app.post("/api/live/session/buyin", async (req, res) => {
   }
 });
 
-app.post("/api/live/session/settle", async (req, res) => {
+app.post("/api/live/session/settle", requireAuth, async (req, res) => {
   const { sessionId, userId, winnings } = req.body;
   if (!sessionId || !userId || winnings === undefined)
     return res.status(400).json({ error: "sessionId, userId and winnings are required" });
@@ -728,7 +833,7 @@ app.post("/api/live/session/settle", async (req, res) => {
   }
 });
 
-app.post("/api/live/session/status", async (req, res) => {
+app.post("/api/live/session/status", requireAuth, async (req, res) => {
   const { sessionId, status } = req.body;
   if (!sessionId || !status)
     return res.status(400).json({ error: "sessionId and status are required" });
@@ -798,11 +903,14 @@ app.post("/api/live/session/status", async (req, res) => {
         // Skip players who never bought in AND never had winnings recorded
         if (winnings === 0 && buyIn === 0) continue;
         const resolvedName = await resolvePlayerName(client, p.name);
+        // Link the Fishes player row to the live user identity so the
+        // leaderboard, debts, and history all share one source of truth.
         const playerRes = await client.query(
-          `INSERT INTO players (name) VALUES ($1)
-           ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+          `INSERT INTO players (name, user_id) VALUES ($1, $2)
+           ON CONFLICT (name) DO UPDATE
+             SET user_id = COALESCE(players.user_id, EXCLUDED.user_id)
            RETURNING id`,
-          [resolvedName]
+          [resolvedName, p.user_id]
         );
         await client.query(
           `INSERT INTO session_results (session_id, player_id, amount)
@@ -861,7 +969,7 @@ app.get("/api/live/session/:idOrCode", async (req, res) => {
 });
 
 // Buy-in status update
-app.patch("/api/live/buyin/:id", async (req, res) => {
+app.patch("/api/live/buyin/:id", requireAuth, async (req, res) => {
   const { status } = req.body;
   if (!status)
     return res.status(400).json({ error: "status is required" });

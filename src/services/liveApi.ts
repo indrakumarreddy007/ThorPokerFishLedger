@@ -1,7 +1,11 @@
 // ---------------------------------------------------------------------------
 // liveApi — Thor live-session feature API client
-// All routes are under /api/live/ to avoid colliding with Fishes routes.
+//
+// All routes are under /api/live/. Auth is unified: every request goes
+// through `api()` which auto-attaches the Bearer token stored by AuthContext.
 // ---------------------------------------------------------------------------
+
+import { api, apiOptional } from './api';
 
 const BASE = '/api/live';
 
@@ -57,13 +61,6 @@ export interface LiveSettlementTx {
 
 // ── Mappers ─────────────────────────────────────────────────────────────────
 
-const mapUser = (u: any): LiveUser => ({
-  id: u.id,
-  name: u.name,
-  username: u.username,
-  mobile: u.mobile,
-});
-
 const mapSession = (s: any): LiveSession => ({
   id: s.id,
   name: s.name,
@@ -92,64 +89,16 @@ const mapBuyIn = (b: any): LiveBuyIn => ({
   timestamp: new Date(b.timestamp).getTime(),
 });
 
-// ── Generic fetch helper ─────────────────────────────────────────────────────
-
-async function apiFetch<T>(
-  url: string,
-  options?: RequestInit
-): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
-  try {
-    const res = await fetch(url, options);
-    const contentType = res.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const data = await res.json();
-      if (!res.ok) return { ok: false, error: data.error || `Error ${res.status}` };
-      return { ok: true, data };
-    }
-    const text = await res.text();
-    return { ok: false, error: `Server error (${res.status}): ${text.slice(0, 120)}` };
-  } catch (e: any) {
-    return { ok: false, error: `Network error: ${e.message}` };
-  }
-}
-
 // ── API object ───────────────────────────────────────────────────────────────
 
 export const liveApi = {
-  // Auth
-  register: async (
-    name: string,
-    username: string,
-    password: string
-  ): Promise<{ success: boolean; user?: LiveUser; error?: string }> => {
-    const r = await apiFetch<{ user: any }>(`${BASE}/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, username, password }),
-    });
-    if (!r.ok) return { success: false, error: r.error };
-    return { success: true, user: mapUser(r.data.user) };
-  },
-
-  login: async (
-    username: string,
-    password: string
-  ): Promise<{ success: boolean; user?: LiveUser; error?: string }> => {
-    const r = await apiFetch<{ user: any }>(`${BASE}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-    });
-    if (!r.ok) return { success: false, error: r.error };
-    return { success: true, user: mapUser(r.data.user) };
-  },
-
-  // Sessions
   getSessions: async (userId: string): Promise<LiveSession[]> => {
-    const res = await fetch(`${BASE}/sessions?userId=${encodeURIComponent(userId)}`);
-    if (!res.ok) return [];
-    const data = await res.json();
-    return data.map(mapSession);
+    try {
+      const data = await api<any[]>(`${BASE}/sessions?userId=${encodeURIComponent(userId)}`);
+      return data.map(mapSession);
+    } catch {
+      return [];
+    }
   },
 
   createSession: async (
@@ -157,25 +106,26 @@ export const liveApi = {
     blindValue: string,
     createdBy: string
   ): Promise<{ success: boolean; session?: LiveSession; error?: string }> => {
-    const r = await apiFetch<any>(`${BASE}/sessions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, blindValue, createdBy }),
-    });
-    if (!r.ok) return { success: false, error: r.error };
-    return { success: true, session: mapSession(r.data) };
+    try {
+      const data = await api<any>(`${BASE}/sessions`, {
+        method: 'POST',
+        body: { name, blindValue, createdBy },
+      });
+      return { success: true, session: mapSession(data) };
+    } catch (e: any) {
+      return { success: false, error: e?.message };
+    }
   },
 
   getSession: async (
     idOrCode: string
   ): Promise<{ session: LiveSession; players: LiveSessionPlayer[]; buyIns: LiveBuyIn[] } | null> => {
-    const res = await fetch(`${BASE}/session/${encodeURIComponent(idOrCode)}`);
-    if (!res.ok) return null;
-    const data = await res.json();
+    const data = await apiOptional<any>(`${BASE}/session/${encodeURIComponent(idOrCode)}`);
+    if (!data) return null;
     return {
       session: mapSession(data.session),
-      players: data.players.map(mapPlayer),
-      buyIns: data.buyIns.map(mapBuyIn),
+      players: (data.players || []).map(mapPlayer),
+      buyIns: (data.buyIns || []).map(mapBuyIn),
     };
   },
 
@@ -184,13 +134,15 @@ export const liveApi = {
     userId: string,
     role: 'admin' | 'player' = 'player'
   ): Promise<{ success: boolean; error?: string; player?: LiveSessionPlayer; sessionId?: string }> => {
-    const r = await apiFetch<{ player: any; sessionId: string }>(`${BASE}/session/join`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, userId, role }),
-    });
-    if (!r.ok) return { success: false, error: r.error };
-    return { success: true, player: mapPlayer(r.data.player), sessionId: r.data.sessionId };
+    try {
+      const data = await api<{ player: any; sessionId: string }>(`${BASE}/session/join`, {
+        method: 'POST',
+        body: { code, userId, role },
+      });
+      return { success: true, player: mapPlayer(data.player), sessionId: data.sessionId };
+    } catch (e: any) {
+      return { success: false, error: e?.message };
+    }
   },
 
   requestBuyIn: async (
@@ -199,37 +151,39 @@ export const liveApi = {
     amount: number,
     status: 'pending' | 'approved' = 'pending'
   ): Promise<{ success: boolean; error?: string; buyIn?: LiveBuyIn }> => {
-    const r = await apiFetch<{ buyIn: any }>(`${BASE}/session/buyin`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, userId, amount, status }),
-    });
-    if (!r.ok) return { success: false, error: r.error };
-    return { success: true, buyIn: mapBuyIn(r.data.buyIn) };
+    try {
+      const data = await api<{ buyIn: any }>(`${BASE}/session/buyin`, {
+        method: 'POST',
+        body: { sessionId, userId, amount, status },
+      });
+      return { success: true, buyIn: mapBuyIn(data.buyIn) };
+    } catch (e: any) {
+      return { success: false, error: e?.message };
+    }
   },
 
   updateBuyInStatus: async (
     buyInId: string,
     status: 'pending' | 'approved' | 'rejected'
   ): Promise<boolean> => {
-    const res = await fetch(`${BASE}/buyin/${buyInId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status }),
-    });
-    return res.ok;
+    try {
+      await api(`${BASE}/buyin/${buyInId}`, { method: 'PATCH', body: { status } });
+      return true;
+    } catch {
+      return false;
+    }
   },
 
   updateSessionStatus: async (
     sessionId: string,
     status: 'active' | 'closed'
   ): Promise<boolean> => {
-    const res = await fetch(`${BASE}/session/status`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, status }),
-    });
-    return res.ok;
+    try {
+      await api(`${BASE}/session/status`, { method: 'POST', body: { sessionId, status } });
+      return true;
+    } catch {
+      return false;
+    }
   },
 
   settlePlayer: async (
@@ -237,17 +191,22 @@ export const liveApi = {
     userId: string,
     winnings: number
   ): Promise<boolean> => {
-    const res = await fetch(`${BASE}/session/settle`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, userId, winnings }),
-    });
-    return res.ok;
+    try {
+      await api(`${BASE}/session/settle`, {
+        method: 'POST',
+        body: { sessionId, userId, winnings },
+      });
+      return true;
+    } catch {
+      return false;
+    }
   },
 
   getUserStats: async (userId: string): Promise<LivePlayerStats> => {
-    const res = await fetch(`${BASE}/stats/${encodeURIComponent(userId)}`);
-    if (!res.ok) return { weeklyPL: 0, monthlyPL: 0, yearlyPL: 0, totalPL: 0 };
-    return res.json();
+    try {
+      return await api(`${BASE}/stats/${encodeURIComponent(userId)}`);
+    } catch {
+      return { weeklyPL: 0, monthlyPL: 0, yearlyPL: 0, totalPL: 0 };
+    }
   },
 };
