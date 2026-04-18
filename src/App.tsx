@@ -216,6 +216,17 @@ export default function App() {
   }, []);
 
   const fetchData = async () => {
+    // Defensive parser: API may return an error object (e.g. 503 when DB
+    // isn't configured) instead of an array. Always coerce to an array so
+    // the UI keeps rendering and shows empty states instead of crashing.
+    const safeArr = async <T,>(r: Response): Promise<T[]> => {
+      try {
+        const j = await r.json();
+        return Array.isArray(j) ? (j as T[]) : [];
+      } catch {
+        return [];
+      }
+    };
     try {
       const [pRes, sRes, stRes, aRes] = await Promise.all([
         fetch('/api/players'),
@@ -223,10 +234,10 @@ export default function App() {
         fetch('/api/settlements'),
         fetch('/api/players/aliases')
       ]);
-      setPlayers(await pRes.json());
-      setSessions(await sRes.json());
-      setSettlements(await stRes.json());
-      setPlayersWithAliases(await aRes.json());
+      setPlayers(await safeArr<Player>(pRes));
+      setSessions(await safeArr<Session>(sRes));
+      setSettlements(await safeArr<Settlement>(stRes));
+      setPlayersWithAliases(await safeArr<PlayerWithAliases>(aRes));
     } catch (error) {
       console.error("Failed to fetch data", error);
     }

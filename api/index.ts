@@ -8,6 +8,8 @@ dotenv.config();
 const app = express();
 app.use(express.json({ limit: "20mb" }));
 
+const HAS_DB = !!process.env.DATABASE_URL;
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_URL?.includes("localhost")
@@ -15,11 +17,37 @@ const pool = new Pool({
     : { rejectUnauthorized: false },
 });
 
+// Short-circuit any DB-touching API call when DATABASE_URL is missing so the
+// page can be previewed without a Postgres instance running locally.
+app.use("/api", (req, res, next) => {
+  if (HAS_DB) return next();
+  if (req.path === "/health") return next();
+  return res.status(503).json({
+    error: "Database not configured",
+    hint:
+      "Set DATABASE_URL in .env (or in the Vercel dashboard) to enable this endpoint.",
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Database initialisation — creates all tables on first run
 // ---------------------------------------------------------------------------
 const initDB = async () => {
-  const client = await pool.connect();
+  if (!process.env.DATABASE_URL) {
+    console.warn(
+      "[startup] DATABASE_URL is not set — running in UI-preview mode. " +
+      "All /api/* endpoints that touch the DB will return 503 until you " +
+      "configure DATABASE_URL in .env (or in the Vercel dashboard)."
+    );
+    return;
+  }
+  let client;
+  try {
+    client = await pool.connect();
+  } catch (err) {
+    console.error("[startup] Could not connect to database:", err);
+    return;
+  }
   try {
     // ── Fishes tables (existing) ────────────────────────────────────────────
     await client.query(`
@@ -126,6 +154,20 @@ const initDB = async () => {
 };
 
 initDB();
+
+// Lightweight health endpoint: confirms the server is up and reports
+// whether the DB is reachable. Useful for Vercel monitoring.
+app.get("/api/health", async (_req, res) => {
+  if (!process.env.DATABASE_URL) {
+    return res.json({ ok: true, db: "missing-DATABASE_URL", uiOnly: true });
+  }
+  try {
+    await pool.query("SELECT 1");
+    res.json({ ok: true, db: "connected" });
+  } catch (err: any) {
+    res.status(503).json({ ok: false, db: "error", error: err?.message });
+  }
+});
 
 // ===========================================================================
 // ── FISHES ROUTES (unchanged) ───────────────────────────────────────────────

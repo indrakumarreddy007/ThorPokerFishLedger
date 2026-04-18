@@ -7,8 +7,9 @@
 }
 
 @layer base {
-  body {
-    @apply bg-zinc-50 text-zinc-900 font-sans;
+  html, body, #root {
+    @apply bg-[#050505] text-zinc-100 font-sans;
+    min-height: 100vh;
   }
 }
 
